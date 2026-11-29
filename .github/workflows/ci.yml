@@ -36,6 +36,9 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Image builds
+        run: docker build -t offline-basket .
+
       - name: Vet
         run: go vet ./...
 
@@ -65,3 +68,8 @@ jobs:
           BASKET_FUZZ_TRIALS: '40000'
           BASKET_FUZZ_SEED: '20261022'
         run: go test ./internal/basket/ -run TestRandomBatches
+
+      - name: Benchmarks still run
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/basket_test?sslmode=disable
+        run: go test -run '^$' -bench . -benchtime 1x ./...

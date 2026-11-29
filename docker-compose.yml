@@ -1,0 +1,21 @@
+# basketd with a real Postgres. Local use only: it runs with header auth.
+#   docker compose up -d --build
+#   docker compose port basket 8080
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: basket
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d basket"]
+      interval: 2s
+      retries: 30
+
+  basket:
+    build: .
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/basket?sslmode=disable
+    ports: ["127.0.0.1::8080"]

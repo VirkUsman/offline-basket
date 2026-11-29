@@ -11,7 +11,7 @@ offline, up to 200 actions, and gets back the whole reconciled cart in one
 response. Sending the same queue again changes nothing. Sending it in a
 different order changes nothing.
 
-Go 1.23, Postgres, no other runtime dependency.
+Go 1.23 or newer, Postgres, no other runtime dependency.
 
 ```
 internal/basket/stamp.go      the order two writes are compared in
@@ -204,8 +204,15 @@ same request. A separate GET would be a second code path with the same answer.
 
 ## Testing
 
-    go test ./...                      56 cases, no database needed
-    DATABASE_URL=... go test ./...     73, adding the Postgres suite
+    go test -race ./...     58 pass, 23 Postgres tests skip without a database
+    make test-db            all 81 against a real Postgres
+
+`make test-db` runs `scripts/with-postgres.sh`: a throwaway `postgres:16`
+container on a random host port, `DATABASE_URL` exported, container removed on
+exit. CI runs both ways, so a skip cannot become permanent.
+
+Last run, `go test -race -count=1 -json ./...` against Postgres 16 in Docker:
+81 tests, 81 passed, 0 skipped.
 
 The randomised search is fixed at 4,000 batches so CI takes a second and a
 failure reproduces. To search harder:
@@ -220,6 +227,109 @@ runs on, so a difference between them would otherwise appear for the first
 time in production. The Postgres suite needs a real server: the things worth
 testing in it are the lock, the rollback and the jsonb round trip, and a mock
 of Postgres would be a mock of the behaviour under test.
+
+Beyond the contract, against real Postgres (`internal/store/postgres/integration_test.go`):
+
+- **Differential test.** 150 random batches, some resending earlier ids, go to
+  the memory store and to Postgres in the same order. Carts, versions and every
+  per-action outcome must match.
+- **Order independence through the database.** Thirty random 25 action batches,
+  each synced in two different orders into two empty databases, land on the
+  same cart.
+- **Concurrency.** Twenty devices add to one SKU at the same moment, the cart
+  holds exactly twenty, and a full concurrent replay changes neither the
+  quantity nor the version. One user's row lock does not block another user.
+- **Concurrent `Migrate`.** Sixteen connections migrating an empty database,
+  five times over.
+- **The documented walk through over HTTP**: two devices, a retry, a removal and
+  a stale add behind it.
+
+## Bugs found by those tests, and fixed
+
+**`Migrate` failed when replicas started together.** Every replica applies the
+schema on start, and `CREATE TABLE IF NOT EXISTS` is not safe against itself in
+Postgres: two sessions pass the existence check and the loser dies on a unique
+violation in `pg_type`. Sixteen concurrent migrations on an empty database
+failed in the first round (`pg_type_typname_nsp_index`, SQLSTATE 23505). The
+schema now runs inside a transaction holding an advisory lock, so replicas take
+turns and the second finds everything present.
+
+**A repeated action id inside one batch was reported `superseded`.** The stores
+only know what was committed before the batch, so the second copy was applied
+again (harmlessly, the delta set is keyed by id) and then answered with the
+wrong outcome. It is now `duplicate`, in both stores.
+
+## Benchmarks
+
+    go test -run '^$' -bench . -benchmem ./internal/basket/
+    make bench-db
+
+Apple M1 Max, 10 cores, macOS, Go 1.27, Postgres 16 in Docker under Colima on
+localhost. The Postgres numbers include a forwarded port into the Colima VM, so
+they are round trip heavy and a database on a real network will differ. One run
+each, `-benchtime 3s`.
+
+In process:
+
+| | per op | allocs |
+|---|---|---|
+| 200 adds into a fresh cart over 50 SKUs | 32.7 us | 154 |
+| `Sync` of 200 new actions, memory store | 75.7 us | 349 |
+| `Sync` replay of 200 duplicates, memory store | 40.1 us | 317 |
+| `View` of a 50 line cart | 14.5 us | 5 |
+
+Postgres:
+
+| | before | after |
+|---|---|---|
+| `Sync`, 1 action onto a 50 line cart | 25.1 ms | 5.2 ms |
+| `Sync`, 200 new actions | 107.6 ms | 5.1 ms |
+| `Sync`, replay of the same 200 | 23.6 ms | 4.3 ms |
+| 10 goroutines, 10 different users, per sync (wall) | 1.90 ms | 0.82 ms |
+| 10 goroutines, one user, per sync (wall) | 11.2 ms | 5.4 ms |
+| HTTP `POST /v1/cart/sync`, 1 action, 10 goroutines (wall) | 0.96 ms | 1.10 ms |
+
+"Before" is the first version of `writeCart`, which issued one statement per
+line and one per action id, all while holding the cart's row lock. Nearly all
+of the 25 ms was round trips. It is now one pipelined `pgx.Batch`, with lines
+and ids sent through `unnest()` so the statement count does not grow with the
+cart. The HTTP row did not improve (0.96 to 1.10 ms, one run each, so call it
+noise or slightly worse): each goroutine there syncs one action onto a cart of
+one line, which leaves nothing to batch, and the cost is the other half dozen
+round trips of the transaction (begin, ensure row, lock, read lines, read ids,
+commit).
+
+Reading the contention rows: syncs for one user serialise on one row lock, so
+the same-user number is roughly the latency of one transaction, about 185 syncs
+a second for a single hot cart. Different users do not wait on each other and
+the throughput is limited by the connection pool and the VM hop. A single
+person rarely produces more than a few syncs a second.
+
+**A limit these benchmarks show.** A line is a set of deltas and an absolute
+write (`set_qty`, `remove_item`, a clear) is what prunes it. A line that only
+ever receives adds keeps every one:
+
+| deltas on the line | one more add (includes cloning the cart) |
+|---|---|
+| 10 | 0.7 us |
+| 100 | 4.0 us |
+| 1,000 | 49 us |
+| 10,000 | 600 us |
+
+Nothing here compacts them. A real cart does not hold a thousand separate adds
+of one item, and the body limit and the 99 quantity cap bound one batch, but
+the structure itself is unbounded and that is stated rather than hidden.
+
+## Docker
+
+    docker compose up -d --build
+    curl -s -X POST "localhost:$(docker compose port basket 8080 | sed 's/.*://')/v1/cart/sync" \
+      -H 'X-User-Id: demo' -d '{"actions":[]}'
+    docker compose down -v
+
+The image is a static binary on distroless. It starts with
+`-insecure-header-auth`, so it is for local use until real token verification
+exists.
 
 ## What this does not do
 
