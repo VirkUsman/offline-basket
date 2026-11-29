@@ -25,9 +25,29 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 // whole of the migration story in this repository: one file, applied on start.
 // A service with one table group and no history does not need a migration
 // tool, and pretending otherwise would be the more complicated choice.
+// migrateLock is an arbitrary number that identifies this schema's advisory
+// lock.
+const migrateLock = 7_203_315_001
+
+// Migrate applies the schema. Every replica runs it on start, often at the
+// same moment, and CREATE TABLE IF NOT EXISTS is not safe against itself:
+// two sessions can both pass the existence check and the loser fails with a
+// unique violation on pg_type. Measured with 16 concurrent callers on an empty
+// database, it failed on the first round. The advisory lock makes the replicas
+// take turns, and the second one finds everything already there.
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, Schema)
-	return err
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(migrateLock)); err != nil {
+		return fmt.Errorf("migrate lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, Schema); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 type dedupe struct {
@@ -154,63 +174,79 @@ func (s *Store) Tx(ctx context.Context, userID string, actionIDs []string, fn fu
 
 // writeCart persists the merged cart and the action ids in the same
 // transaction. Splitting them is the bug described on basket.Store.
+//
+// Everything goes out as one pipelined batch: one round trip instead of one
+// per line and one per action id. The first version issued them one at a time
+// and a sync of a single action on a 50 line cart took 25 ms against a local
+// Postgres, nearly all of it round trips made while holding the cart's row
+// lock. Lines and ids go in through unnest() so the statement count does not
+// grow with the cart.
 func writeCart(ctx context.Context, tx pgx.Tx, c *basket.Cart, applied []string) error {
-	if _, err := tx.Exec(ctx,
+	b := &pgx.Batch{}
+	b.Queue(
 		`UPDATE carts
 		    SET cleared_seq = $2, cleared_dev = $3, cleared_act = $4,
 		        version = $5, updated_at = now()
 		  WHERE user_id = $1`,
-		c.UserID, int64(c.Cleared.Seq), c.Cleared.DeviceID, c.Cleared.ActionID, int64(c.Version),
-	); err != nil {
-		return fmt.Errorf("save cart: %w", err)
-	}
+		c.UserID, int64(c.Cleared.Seq), c.Cleared.DeviceID, c.Cleared.ActionID, int64(c.Version))
 
 	// The merge deletes a line outright when a clear covers it, so the rows
 	// that are gone from the map have to go from the table too. The cart is
 	// tens of lines, so replacing the set is cheaper to write and to reason
 	// about than tracking which ones changed.
-	keep := make([]string, 0, len(c.Lines))
-	for sku := range c.Lines {
-		keep = append(keep, sku)
-	}
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM cart_lines WHERE user_id = $1 AND NOT (sku = ANY($2))`,
-		c.UserID, keep); err != nil {
-		return fmt.Errorf("prune lines: %w", err)
-	}
-
-	for _, l := range c.Lines {
-		deltas := l.Deltas
-		if deltas == nil {
-			deltas = map[string]basket.Delta{}
+	n := len(c.Lines)
+	skus := make([]string, 0, n)
+	bases := make([]int32, 0, n)
+	seqs := make([]int64, 0, n)
+	devs := make([]string, 0, n)
+	acts := make([]string, 0, n)
+	deltas := make([]string, 0, n)
+	for sku, l := range c.Lines {
+		d := l.Deltas
+		if d == nil {
+			d = map[string]basket.Delta{}
 		}
-		raw, err := json.Marshal(deltas)
+		raw, err := json.Marshal(d)
 		if err != nil {
 			return fmt.Errorf("encode deltas for %s: %w", l.SKU, err)
 		}
-		if _, err := tx.Exec(ctx,
+		skus = append(skus, sku)
+		bases = append(bases, int32(l.Base))
+		seqs = append(seqs, int64(l.BaseAt.Seq))
+		devs = append(devs, l.BaseAt.DeviceID)
+		acts = append(acts, l.BaseAt.ActionID)
+		deltas = append(deltas, string(raw))
+	}
+	b.Queue(`DELETE FROM cart_lines WHERE user_id = $1 AND NOT (sku = ANY($2))`, c.UserID, skus)
+	if n > 0 {
+		b.Queue(
 			`INSERT INTO cart_lines (user_id, sku, base, base_seq, base_dev, base_act, deltas)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7)
+			 SELECT $1, t.sku, t.base, t.seq, t.dev, t.act, t.deltas::jsonb
+			   FROM unnest($2::text[], $3::int[], $4::bigint[], $5::text[], $6::text[], $7::text[])
+			        AS t(sku, base, seq, dev, act, deltas)
 			 ON CONFLICT (user_id, sku) DO UPDATE
 			    SET base = EXCLUDED.base, base_seq = EXCLUDED.base_seq,
 			        base_dev = EXCLUDED.base_dev, base_act = EXCLUDED.base_act,
 			        deltas = EXCLUDED.deltas`,
-			c.UserID, l.SKU, l.Base, int64(l.BaseAt.Seq), l.BaseAt.DeviceID, l.BaseAt.ActionID, raw,
-		); err != nil {
-			return fmt.Errorf("save line %s: %w", l.SKU, err)
-		}
+			c.UserID, skus, bases, seqs, devs, acts, deltas)
 	}
-
-	for _, id := range applied {
+	if len(applied) > 0 {
 		// DO NOTHING covers the race this lock does not: the same action id
 		// arriving for the same user on a connection that was waiting.
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO applied_actions (user_id, action_id) VALUES ($1,$2)
-			 ON CONFLICT (user_id, action_id) DO NOTHING`, c.UserID, id); err != nil {
-			return fmt.Errorf("record action %s: %w", id, err)
+		b.Queue(
+			`INSERT INTO applied_actions (user_id, action_id)
+			 SELECT $1, unnest($2::text[])
+			 ON CONFLICT (user_id, action_id) DO NOTHING`, c.UserID, applied)
+	}
+
+	br := tx.SendBatch(ctx, b)
+	for i := 0; i < b.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return fmt.Errorf("save cart (statement %d): %w", i, err)
 		}
 	}
-	return nil
+	return br.Close()
 }
 
 // SweepApplied drops idempotency records past the retention window and
