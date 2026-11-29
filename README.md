@@ -1,7 +1,5 @@
 # offline-basket
 
-_Built with AI assistance._
-
 A cart service for a native app that keeps taking taps after the signal has
 gone, and for the two devices one person uses, which come back disagreeing
 about what is in the basket.
