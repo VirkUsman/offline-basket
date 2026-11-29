@@ -117,18 +117,23 @@ func Sync(ctx context.Context, s Store, userID string, actions []Action) (SyncRe
 	}
 
 	cart, err := s.Tx(ctx, userID, ids, func(c *Cart, d Dedupe) error {
+		// Ids absorbed earlier in this same batch. The stores' Seen only knows
+		// what was committed before the batch, so without this a repeated id
+		// inside one batch was reported as superseded instead of duplicate.
+		inBatch := make(map[string]bool, len(actions))
 		for _, a := range actions {
 			switch verr := a.Validate(); {
 			case verr != nil:
 				res.Results = append(res.Results, ActionResult{
 					ID: a.ID, Outcome: Rejected, Error: verr.Error()})
-			case d.Seen(a.ID):
+			case inBatch[a.ID] || d.Seen(a.ID):
 				// Seen before. Not re-applied, and not an error: this is a
 				// retry of a batch that landed.
 				res.Results = append(res.Results, ActionResult{ID: a.ID, Outcome: Duplicate})
 			default:
 				changed := c.Apply(a)
 				d.Record(a.ID)
+				inBatch[a.ID] = true
 				out := Superseded
 				if changed {
 					out = Applied
